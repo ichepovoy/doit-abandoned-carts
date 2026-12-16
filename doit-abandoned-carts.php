@@ -2,14 +2,14 @@
 /**
  * Plugin Name: DoIT Abandoned Carts
  * Description: Opt-in manual cart recovery for WooCommerce classic checkout.
- * Version: 0.3.1
+ * Version: 0.3.2
  * Requires PHP: 7.4
  * Requires Plugins: woocommerce
  * Author: DO IT
  */
 defined('ABSPATH') || exit;
 final class DoIT_AC {
-    const VERSION = '0.3.1';
+    const VERSION = '0.3.2';
     static function setting($key) {
         $defaults=['consent'=>0,'minutes'=>60,'discount'=>50,'hours'=>48,'days'=>30,'allow_without_consent'=>0];
         $options=(array)get_option('doit_ac_settings',[]);
@@ -108,7 +108,7 @@ final class DoIT_AC {
         try {
             $coupon=self::create_coupon($email,true);
             update_user_meta($uid,'doit_ac_test_coupon',$coupon->get_id());
-        } catch (Throwable $e) { wp_die('Не вдалося створити тестовий купон. Перевірте налаштування WooCommerce.'); }
+        } catch (Throwable $e) { wp_die(esc_html('Не вдалося створити тестовий купон: '.sanitize_text_field($e->getMessage())), 'DoIT Abandoned Carts', ['back_link'=>true]); }
         wp_safe_redirect(admin_url('admin.php?page=doit-ac-settings')); exit;
     }
     static function test_coupon_delete() {
@@ -287,22 +287,36 @@ final class DoIT_AC {
         if ($row->currency!=='UAH' || get_woocommerce_currency()!=='UAH') wp_die('MVP supports UAH only.');
         if (1!==$wpdb->update($t,['state'=>'sending'],['id'=>$id,'state'=>'active'])) wp_die('Already processed.');
         $coupon=null;
+        $stage='token';
+        $mail_error='';
+        $capture_mail_error=static function($error) use (&$mail_error) { $mail_error=$error->get_error_message(); };
         try {
             $token=bin2hex(random_bytes(32)); $expiry=time()+self::setting('hours')*3600;
+            $stage='coupon';
             $coupon=self::create_coupon($row->email);
             $expiry=$coupon->get_date_expires()->getTimestamp();
+            $stage='database';
             $updated=$wpdb->update($t,['token_hash'=>hash('sha256',$token),'expires'=>$expiry,'coupon_id'=>$coupon->get_id()],['id'=>$id,'state'=>'sending']);
-            if ($updated!==1 || !self::can_send($row) || self::existing_order($row)) throw new RuntimeException('Cart no longer eligible');
+            if ($updated!==1) throw new RuntimeException('Coupon reference update failed: '.($wpdb->last_error ?: 'Cart state changed'));
+            $stage='eligibility';
+            if (!self::can_send($row) || self::existing_order($row)) throw new RuntimeException('Cart no longer eligible');
             $link=add_query_arg('doit_ac_recover',$token,home_url('/'));
             $unsubscribe=add_query_arg('doit_ac_unsubscribe',$token,home_url('/'));
             [$subject,$body]=self::message($coupon->get_code(),$link,$unsubscribe);
-            if (!wp_mail($row->email,$subject,$body)) throw new RuntimeException('Mail failed');
+            $stage='mail';
+            add_action('wp_mail_failed',$capture_mail_error);
+            try { $accepted=wp_mail($row->email,$subject,$body); }
+            finally { remove_action('wp_mail_failed',$capture_mail_error); }
+            if (!$accepted) throw new RuntimeException($mail_error ?: 'wp_mail returned false');
+            $stage='sent';
             $wpdb->update($t,['sent_at'=>time()],['id'=>$id]);
             $wpdb->update($t,['state'=>'sent'],['id'=>$id,'state'=>'sending']);
         } catch (Throwable $e) {
             if ($coupon && $coupon->get_id()) $coupon->delete(true);
             $wpdb->update($t,['state'=>'failed','token_hash'=>null,'coupon_id'=>0],['id'=>$id,'state'=>'sending']);
-            wp_die('Sending failed. Check mail configuration and cart status.');
+            $detail=sanitize_text_field($e->getMessage());
+            // Diagnostics are restricted to the administrator initiating this request.
+            wp_die(esc_html('Помилка на етапі '.$stage.': '.$detail), 'DoIT Abandoned Carts', ['back_link'=>true]);
         }
         wp_safe_redirect(admin_url('admin.php?page=doit-ac')); exit;
     }
