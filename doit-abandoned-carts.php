@@ -2,14 +2,14 @@
 /**
  * Plugin Name: DoIT Abandoned Carts
  * Description: Opt-in manual cart recovery for WooCommerce classic checkout.
- * Version: 0.3.4
+ * Version: 0.3.5
  * Requires PHP: 7.4
  * Requires Plugins: woocommerce
  * Author: DO IT
  */
 defined('ABSPATH') || exit;
 final class DoIT_AC {
-    const VERSION = '0.3.4';
+    const VERSION = '0.3.5';
     static function setting($key) {
         $defaults=['consent'=>0,'minutes'=>60,'discount'=>50,'hours'=>48,'days'=>30,'allow_without_consent'=>0];
         $options=(array)get_option('doit_ac_settings',[]);
@@ -28,14 +28,14 @@ final class DoIT_AC {
         $vars=['{discount}'=>self::setting('discount'),'{hours}'=>self::setting('hours')];
         $text=self::email_template('body');
         // Legacy plain-text templates included these lines; the HTML layout renders them separately.
-        $text=preg_replace('/^[ \t]*(?:Промокод|Відновити кошик|Відмовитися від нагадувань)\s*:\s*\{(?:coupon|recovery_url|unsubscribe_url)\}[ \t]*$/mu','',$text);
+        $text=preg_replace('/^[ \t]*(?:Промокод|Відновити кошик|Відмовитися від нагадувань)[ \t]*:[ \t]*\{(?:coupon|recovery_url|unsubscribe_url)\}[ \t]*\r?$/mu','',$text);
         $text=strtr($text,$vars+['{coupon}'=>$code,'{recovery_url}'=>'','{unsubscribe_url}'=>'']);
         $brand=self::sender('from_name') ?: get_bloginfo('name');
         $brand=esc_html(wp_strip_all_tags($brand));
         $content=nl2br(esc_html(trim($text)),false);
         $button=$preview?'<span style="display:inline-block;padding:15px 28px;color:#fff;font-weight:bold">Завершити замовлення</span>':'<a href="'.esc_url($link).'" style="display:inline-block;padding:15px 28px;color:#fff;text-decoration:none;font-weight:bold">Завершити замовлення</a>';
         $footer=$preview?'Відмовитися від нагадувань':'<a href="'.esc_url($unsubscribe).'" style="color:#666;text-decoration:underline">Відмовитися від нагадувань</a>';
-        $html='<!doctype html><html lang="uk"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"></head><body style="margin:0;padding:0;background:#f4f5f2;font-family:Arial,sans-serif;color:#242424"><table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#f4f5f2"><tr><td align="center" style="padding:24px 12px"><table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:600px;background:#fff;border:1px solid #e2e5dd"><tr><td align="center" style="padding:24px 20px;border-bottom:4px solid #668719;font-size:22px;font-weight:bold;color:#567414">'.$brand.'</td></tr><tr><td style="padding:28px 24px;font-size:16px;line-height:1.65">'.$content.'</td></tr><tr><td style="padding:0 24px 24px"><table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#f0f4e7;border:1px solid #dce4cb"><tr><td align="center" style="padding:22px 12px"><div style="font-size:13px;color:#52613b">Ваш персональний промокод</div><div style="font-size:24px;font-weight:bold;letter-spacing:1px;margin:10px 0;word-break:break-all">'.esc_html($code).'</div><div style="font-size:15px">Знижка '.esc_html((string)self::setting('discount')).' грн · Діє '.esc_html((string)self::setting('hours')).' год.</div></td></tr></table></td></tr><tr><td align="center" style="padding:0 24px 28px"><table role="presentation" cellspacing="0" cellpadding="0"><tr><td bgcolor="#587b14" style="border-radius:4px">'.$button.'</td></tr></table></td></tr><tr><td style="padding:0 24px 28px;font-size:15px;line-height:1.6">З повагою,<br>'.$brand.'</td></tr><tr><td align="center" style="padding:18px 20px;background:#fafafa;border-top:1px solid #e5e5e5;font-size:12px;color:#666">'.$footer.'</td></tr></table></td></tr></table></body></html>';
+        $html='<!doctype html><html lang="uk"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"></head><body style="margin:0;padding:0;background:#f4f5f2;font-family:Arial,sans-serif;color:#242424"><table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#f4f5f2"><tr><td align="center" style="padding:24px 12px"><table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:600px;background:#fff;border:1px solid #e2e5dd"><tr><td align="center" style="padding:24px 20px;border-bottom:4px solid #668719;font-size:22px;font-weight:bold;color:#567414">'.$brand.'</td></tr><tr><td style="padding:28px 24px;font-size:16px;line-height:1.65">'.$content.'</td></tr><tr><td style="padding:0 24px 24px"><table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#f0f4e7;border:1px solid #dce4cb"><tr><td align="center" style="padding:22px 12px"><div style="font-size:13px;color:#52613b">Ваш персональний промокод</div><div style="font-size:24px;font-weight:bold;letter-spacing:1px;margin:10px 0;word-break:break-all">'.esc_html($code).'</div><div style="font-size:15px">Знижка '.esc_html((string)self::setting('discount')).' грн · Діє '.esc_html((string)self::setting('hours')).' год.</div></td></tr></table></td></tr><tr><td align="center" style="padding:0 24px 28px"><table role="presentation" cellspacing="0" cellpadding="0"><tr><td bgcolor="#587b14" style="border-radius:4px">'.$button.'</td></tr></table></td></tr><tr><td align="center" style="padding:18px 20px;background:#fafafa;border-top:1px solid #e5e5e5;font-size:12px;color:#666">'.$footer.'</td></tr></table></td></tr></table></body></html>';
         return [strtr(self::email_template('subject'),$vars),$html];
     }
     static function suppression_key($email) {
