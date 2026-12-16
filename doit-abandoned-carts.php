@@ -2,18 +2,31 @@
 /**
  * Plugin Name: DoIT Abandoned Carts
  * Description: Opt-in manual cart recovery for WooCommerce classic checkout.
- * Version: 0.2.0
+ * Version: 0.3.0
  * Requires PHP: 7.4
  * Requires Plugins: woocommerce
  * Author: DO IT
  */
 defined('ABSPATH') || exit;
 final class DoIT_AC {
-    const VERSION = '0.2.0';
+    const VERSION = '0.3.0';
     static function setting($key) {
         $defaults=['consent'=>0,'minutes'=>60,'discount'=>50,'hours'=>48,'days'=>30,'allow_without_consent'=>0];
         $options=(array)get_option('doit_ac_settings',[]);
         return isset($options[$key]) ? (int)$options[$key] : $defaults[$key];
+    }
+    static function email_template($key) {
+        $defaults=['subject'=>'Ваша покупка чекає на вас','body'=>"Вітаємо!\n\nВи не завершили оформлення замовлення. Ми підготували для вас знижку {discount} грн протягом {hours} годин.\n\nПромокод: {coupon}\nВідновити кошик: {recovery_url}"];
+        $opts=(array)get_option('doit_ac_settings',[]);
+        return $opts[$key] ?? $defaults[$key];
+    }
+    static function message($code,$link,$unsubscribe) {
+        $vars=['{discount}'=>self::setting('discount'),'{hours}'=>self::setting('hours'),'{coupon}'=>$code,'{recovery_url}'=>$link];
+        $body=strtr(self::email_template('body'),$vars);
+        if (strpos($body,$code)===false) $body.="\nПромокод: ".$code;
+        if (strpos($body,$link)===false) $body.="\nВідновити кошик: ".$link;
+        $body.="\n\nВідмовитися від нагадувань: ".$unsubscribe;
+        return [strtr(self::email_template('subject'),['{discount}'=>self::setting('discount'),'{hours}'=>self::setting('hours')]),$body];
     }
     static function suppression_key($email) {
         return 'doit_ac_optout_'.hash_hmac('sha256',strtolower(trim($email)),wp_salt('auth'));
@@ -30,6 +43,8 @@ final class DoIT_AC {
             foreach (['consent','allow_without_consent'] as $k) $opts[$k]=empty($_POST[$k])?0:1;
             foreach (['minutes'=>[1,10080],'discount'=>[1,100000],'hours'=>[1,720],'days'=>[1,365]] as $k=>$bounds)
                 $opts[$k]=max($bounds[0],min($bounds[1],absint($_POST[$k] ?? self::setting($k))));
+            $opts['subject']=sanitize_text_field(wp_unslash($_POST['subject'] ?? self::email_template('subject')));
+            $opts['body']=sanitize_textarea_field(wp_unslash($_POST['body'] ?? self::email_template('body')));
             update_option('doit_ac_settings',$opts,false);
             echo '<div class="notice notice-success"><p>Налаштування збережено.</p></div>';
         }
@@ -40,6 +55,9 @@ final class DoIT_AC {
         foreach (['minutes'=>'Неактивність, хв','discount'=>'Знижка, грн','hours'=>'Дія купона, год','days'=>'Зберігання, днів'] as $k=>$label)
             echo '<p><label>'.esc_html($label).' <input type="number" min="1" name="'.esc_attr($k).'" value="'.self::setting($k).'"></label></p>';
         echo '<p>Лише ручне надсилання. Повідомте про обробку даних у політиці конфіденційності.</p>';
+        echo '<h2>Шаблон листа</h2><p><label>Тема<br><input class="regular-text" name="subject" value="'.esc_attr(self::email_template('subject')).'"></label></p>';
+        echo '<p><label>Текст листа<br><textarea class="large-text" rows="12" name="body">'.esc_textarea(self::email_template('body')).'</textarea></label></p>';
+        echo '<p>Змінні: <code>{discount}</code>, <code>{hours}</code>, <code>{coupon}</code>, <code>{recovery_url}</code>. Посилання відписки додається автоматично.</p>';
         submit_button(); echo '</form></div>';
     }
     static function table() { global $wpdb; return $wpdb->prefix . 'doit_abandoned_carts'; }
@@ -59,6 +77,8 @@ final class DoIT_AC {
             state varchar(20) NOT NULL DEFAULT 'active',
             token_hash char(64) DEFAULT NULL,
             expires bigint unsigned NOT NULL DEFAULT 0,
+            sent_at bigint unsigned NOT NULL DEFAULT 0,
+            recovered tinyint unsigned NOT NULL DEFAULT 0,
             coupon_id bigint unsigned NOT NULL DEFAULT 0,
             order_id bigint unsigned NOT NULL DEFAULT 0,
             PRIMARY KEY  (id),
@@ -80,6 +100,7 @@ final class DoIT_AC {
         add_action('woocommerce_store_api_checkout_order_processed',[self::class,'ordered']);
         add_action('admin_menu',[self::class,'menu']);
         add_action('admin_post_doit_ac_send',[self::class,'send']);
+        add_action('admin_post_doit_ac_delete',[self::class,'delete_cart']);
         add_action('template_redirect',[self::class,'recover']);
         add_action('doit_ac_cleanup',[self::class,'cleanup']);
     }
@@ -126,6 +147,11 @@ final class DoIT_AC {
         global $wpdb;
         if (!is_a($order,'WC_Order')) return;
         $t=self::table();
+        // Attribute recovery only when the order actually uses the issued coupon.
+        foreach ($order->get_coupon_codes() as $code) {
+            $cid=wc_get_coupon_id_by_code($code);
+            if ($cid) $wpdb->query($wpdb->prepare("UPDATE $t SET recovered=1, state='ordered', order_id=%d WHERE coupon_id=%d AND state IN ('sent','sending') AND email=%s",$order->get_id(),$cid,$order->get_billing_email()));
+        }
         $hash=self::session_hash();
         if ($hash) $wpdb->query($wpdb->prepare("UPDATE $t SET state='ordered', order_id=%d WHERE session_hash=%s",$order->get_id(),$hash));
         if ($order->get_billing_email()) $wpdb->query($wpdb->prepare("UPDATE $t SET state='ordered',order_id=%d WHERE email=%s AND state IN ('active','sent','sending','failed')",$order->get_id(),$order->get_billing_email()));
@@ -137,26 +163,56 @@ final class DoIT_AC {
         add_submenu_page('woocommerce','Покинуті кошики','Покинуті кошики','manage_woocommerce','doit-ac',[self::class,'page']);
         add_submenu_page('woocommerce','Налаштування кошиків','Налаштування кошиків','manage_woocommerce','doit-ac-settings',[self::class,'settings_page']);
     }
+    static function eligible($row) {
+        return $row->state==='active' && $row->touched<=time()-self::setting('minutes')*60 && self::can_send($row) && $row->currency==='UAH' && get_woocommerce_currency()==='UAH' && !self::existing_order($row);
+    }
+    static function delete_cart() {
+        if (!current_user_can('manage_woocommerce')) wp_die('Forbidden');
+        $id=absint($_POST['id'] ?? 0); check_admin_referer('doit_ac_delete_'.$id);
+        global $wpdb; $t=self::table();
+        $row=$wpdb->get_row($wpdb->prepare("SELECT * FROM $t WHERE id=%d",$id));
+        if ($row && $row->state!=='sending') {
+            if ($wpdb->delete($t,['id'=>$id,'state'=>$row->state]) && $row->coupon_id && !$row->order_id) wp_trash_post($row->coupon_id);
+        }
+        wp_safe_redirect(admin_url('admin.php?page=doit-ac')); exit;
+    }
+    static function action_form($row,$action,$label) {
+        echo '<form method="post" action="'.esc_url(admin_url('admin-post.php')).'" style="margin:6px 0"><input type="hidden" name="action" value="doit_ac_'.esc_attr($action).'"><input type="hidden" name="id" value="'.(int)$row->id.'">';
+        wp_nonce_field('doit_ac_'.$action.'_'.$row->id);
+        submit_button($label,'secondary','submit',false); echo '</form>';
+    }
     static function page() {
         if (!current_user_can('manage_woocommerce')) return;
-        global $wpdb; $t=self::table();
-        $rows=$wpdb->get_results($wpdb->prepare("SELECT * FROM $t WHERE touched<=%d OR state<>'active' ORDER BY touched DESC LIMIT 200",time()-self::setting('minutes')*60));
-        echo '<div class="wrap"><h1>Покинуті кошики</h1><p>Лише ручна відправка. Налаштування знижки та терміну — у підменю WooCommerce.</p><table class="widefat striped"><thead><tr><th>Email</th><th>Товари</th><th>Сума</th><th>Активність</th><th>Статус</th><th>Дія</th></tr></thead><tbody>';
+        global $wpdb; $t=self::table(); $cutoff=time()-self::setting('minutes')*60;
+        $stats=$wpdb->get_row($wpdb->prepare("SELECT SUM(state='active' AND touched>%d) AS live_count,SUM(state='active' AND touched<=%d) AS abandoned,SUM(sent_at>0 OR state='sent') AS mailed,SUM(recovered=1) AS recovered FROM $t",$cutoff,$cutoff));
+        $page=max(1,absint($_GET['paged'] ?? 1)); $count=(int)$wpdb->get_var("SELECT COUNT(*) FROM $t");
+        $rows=$wpdb->get_results($wpdb->prepare("SELECT * FROM $t ORDER BY touched DESC LIMIT 50 OFFSET %d",($page-1)*50));
+        echo '<div class="wrap"><h1>Покинуті кошики</h1><p>Лише ручна відправка. Статистика за збереженими записами; повернення — замовлення з персональним купоном, не обов’язково оплачене.</p><div style="display:flex;gap:16px;flex-wrap:wrap;margin:16px 0">';
+        foreach (['live_count'=>'Активні','abandoned'=>'Покинуті','mailed'=>'Надіслано','recovered'=>'Повернені'] as $k=>$label)
+            echo '<div style="background:white;border:1px solid #c3c4c7;padding:16px;min-width:140px"><strong>'.esc_html($label).'</strong><div style="font-size:24px;margin-top:8px">'.(int)($stats->$k ?? 0).'</div></div>';
+        echo '</div><table class="widefat striped"><thead><tr><th>Email</th><th>Товари</th><th>Сума</th><th>Активність</th><th>Статус</th><th>Промокод</th><th>Надіслано</th><th>Дія</th></tr></thead><tbody>';
+        if (!$rows) echo '<tr><td colspan="8">Кошиків ще немає.</td></tr>';
         foreach ($rows as $row) {
             $names=[]; foreach ((array)json_decode($row->items,true) as $item) {
                 $p=wc_get_product($item['variation_id'] ?: $item['product_id']);
                 $names[]=($p?$p->get_name():'#'.$item['product_id']).' × '.$item['quantity'];
             }
-            echo '<tr><td>'.esc_html($row->email).'</td><td>'.esc_html(implode(', ',$names)).'</td><td>'.wp_kses_post(wc_price($row->total,['currency'=>$row->currency])).'</td><td>'.esc_html(wp_date('d.m.Y H:i',$row->touched)).'</td><td>'.esc_html($row->state).'</td><td>';
-            if ($row->state==='active' && self::can_send($row) && !self::existing_order($row)) {
-                echo '<form method="post" action="'.esc_url(admin_url('admin-post.php')).'"><input type="hidden" name="action" value="doit_ac_send"><input type="hidden" name="id" value="'.(int)$row->id.'">';
-                wp_nonce_field('doit_ac_send_'.$row->id);
-                submit_button('Надіслати пропозицію','secondary','submit',false);
-                echo '</form>';
-            }
+            $status=$row->state==='active'?($row->touched<=$cutoff?'abandoned':'active'):$row->state;
+            if ($row->recovered) $status='recovered';
+            $labels=['active'=>['Активний','#2271b1'],'abandoned'=>['Покинутий','#996800'],'sent'=>['Лист надіслано','#50575e'],'sending'=>['Надсилання','#50575e'],'ordered'=>['Замовлення створено','#50575e'],'recovered'=>['Повернений','#00844a'],'failed'=>['Помилка','#b32d2e']];
+            [$label,$color]=$labels[$status] ?? [$status,'#50575e'];
+            $coupon=$row->coupon_id?new WC_Coupon($row->coupon_id):null;
+            echo '<tr><td>'.esc_html($row->email).'</td><td>'.esc_html(implode(', ',$names)).'</td><td>'.wp_kses_post(wc_price($row->total,['currency'=>$row->currency])).'</td><td>'.esc_html(wp_date('d.m.Y H:i',$row->touched)).'</td><td><strong style="color:'.esc_attr($color).'">'.esc_html($label).'</strong></td><td>'.esc_html($coupon?$coupon->get_code():'—').'</td><td>'.esc_html($row->sent_at?wp_date('d.m.Y H:i',$row->sent_at):'—').'</td><td>';
+            if (self::eligible($row)) {
+                [$subject,$body]=self::message('DOIT-DEMO','[Посилання відновлення]','[Посилання відписки]');
+                echo '<details><summary>Попередній перегляд листа</summary><p><strong>'.esc_html($subject).'</strong></p><pre style="white-space:pre-wrap">'.esc_html($body).'</pre><p>Демонстраційний код; справжній буде створено при відправці.</p>';
+                self::action_form($row,'send','Надіслати пропозицію'); echo '</details>';
+            } elseif ($status==='abandoned') echo '<p>Надсилання недоступне: перевірте згоду, відписку, валюту або наявність замовлення.</p>';
+            if ($row->order_id) { $order=wc_get_order($row->order_id); if ($order) echo '<p><a href="'.esc_url($order->get_edit_order_url()).'">Замовлення #'.(int)$row->order_id.'</a></p>'; }
+            if ($row->state!=='sending') { echo '<details><summary>Видалити кошик</summary><p>Видалити запис без можливості відновлення?</p>'; self::action_form($row,'delete','Підтвердити видалення'); echo '</details>'; }
             echo '</td></tr>';
         }
-        echo '</tbody></table></div>';
+        echo '</tbody></table><p>'.wp_kses_post(paginate_links(['base'=>add_query_arg('paged','%#%',admin_url('admin.php?page=doit-ac')),'format'=>'','current'=>$page,'total'=>max(1,(int)ceil($count/50))])).'</p></div>';
     }
     static function send() {
         if (!current_user_can('manage_woocommerce')) wp_die('Forbidden',403);
@@ -180,8 +236,9 @@ final class DoIT_AC {
             if ($updated!==1 || !self::can_send($row) || self::existing_order($row)) throw new RuntimeException('Cart no longer eligible');
             $link=add_query_arg('doit_ac_recover',$token,home_url('/'));
             $unsubscribe=add_query_arg('doit_ac_unsubscribe',$token,home_url('/'));
-            $body="Вітаємо!\n\nВи не завершили оформлення замовлення. Ми підготували для вас знижку ".self::setting('discount')." грн на замовлення протягом ".self::setting('hours')." годин.\n\nПромокод: ".$coupon->get_code()."\nВідновити кошик: ".$link."\n\nВідмовитися від нагадування: ".$unsubscribe;
-            if (!wp_mail($row->email,'Ваша покупка чекає на вас',$body)) throw new RuntimeException('Mail failed');
+            [$subject,$body]=self::message($coupon->get_code(),$link,$unsubscribe);
+            if (!wp_mail($row->email,$subject,$body)) throw new RuntimeException('Mail failed');
+            $wpdb->update($t,['sent_at'=>time()],['id'=>$id]);
             $wpdb->update($t,['state'=>'sent'],['id'=>$id,'state'=>'sending']);
         } catch (Throwable $e) {
             if ($coupon && $coupon->get_id()) $coupon->delete(true);
