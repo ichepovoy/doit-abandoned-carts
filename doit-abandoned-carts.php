@@ -2,14 +2,14 @@
 /**
  * Plugin Name: DoIT Abandoned Carts
  * Description: Opt-in manual cart recovery for WooCommerce classic checkout.
- * Version: 0.3.0
+ * Version: 0.3.1
  * Requires PHP: 7.4
  * Requires Plugins: woocommerce
  * Author: DO IT
  */
 defined('ABSPATH') || exit;
 final class DoIT_AC {
-    const VERSION = '0.3.0';
+    const VERSION = '0.3.1';
     static function setting($key) {
         $defaults=['consent'=>0,'minutes'=>60,'discount'=>50,'hours'=>48,'days'=>30,'allow_without_consent'=>0];
         $options=(array)get_option('doit_ac_settings',[]);
@@ -58,7 +58,69 @@ final class DoIT_AC {
         echo '<h2>Шаблон листа</h2><p><label>Тема<br><input class="regular-text" name="subject" value="'.esc_attr(self::email_template('subject')).'"></label></p>';
         echo '<p><label>Текст листа<br><textarea class="large-text" rows="12" name="body">'.esc_textarea(self::email_template('body')).'</textarea></label></p>';
         echo '<p>Змінні: <code>{discount}</code>, <code>{hours}</code>, <code>{coupon}</code>, <code>{recovery_url}</code>. Посилання відписки додається автоматично.</p>';
-        submit_button(); echo '</form></div>';
+        submit_button(); echo '</form>';
+        self::test_coupon_panel();
+        echo '</div>';
+    }
+    static function create_coupon($email,$test=false) {
+        if (!is_email($email) || get_woocommerce_currency()!=='UAH') throw new RuntimeException('Invalid email or currency.');
+        $coupon=new WC_Coupon();
+        $coupon->set_code(($test?'doit-test-':'doit-').bin2hex(random_bytes(8)));
+        $coupon->set_discount_type('fixed_cart');
+        $coupon->set_amount(self::setting('discount'));
+        $coupon->set_usage_limit(1);
+        $coupon->set_usage_limit_per_user(1);
+        $coupon->set_email_restrictions([$email]);
+        $coupon->set_date_expires(time()+self::setting('hours')*3600);
+        $coupon->set_individual_use(true);
+        if ($test) {
+            $coupon->set_description('DoIT — тестовий купон, без надсилання листа');
+            $coupon->update_meta_data('_doit_ac_test',1);
+        }
+        $coupon->save();
+        if (!$coupon->get_id()) throw new RuntimeException('Coupon creation failed');
+        return $coupon;
+    }
+    static function test_coupon_panel() {
+        $id=(int)get_user_meta(get_current_user_id(),'doit_ac_test_coupon',true);
+        $coupon=$id?new WC_Coupon($id):null;
+        echo '<hr><h2>Тестування генерації промокоду</h2><p>Створює справжній одноразовий купон WooCommerce для вашого тестового email. Не надсилає листів, не змінює кошики та статистику. Використовуйте лише власну тестову адресу.</p>';
+        if ($coupon && $coupon->get_id() && $coupon->get_meta('_doit_ac_test')) {
+            $expiry=$coupon->get_date_expires();
+            echo '<div class="notice notice-info inline"><p><strong>Код:</strong> <code>'.esc_html($coupon->get_code()).'</code> · ID: '.(int)$coupon->get_id().' · Знижка: '.esc_html($coupon->get_amount()).' грн · Діє до: '.esc_html($expiry?wp_date('d.m.Y H:i',$expiry->getTimestamp()):'—').'</p><p>Email: '.esc_html(implode(', ',$coupon->get_email_restrictions())).' · Ліміт: '.(int)$coupon->get_usage_limit().' · Використано: '.(int)$coupon->get_usage_count().'</p><p><a href="'.esc_url(get_edit_post_link($coupon->get_id(),'raw')).'">Відкрити купон WooCommerce</a></p></div>';
+            echo '<form method="post" action="'.esc_url(admin_url('admin-post.php')).'"><input type="hidden" name="action" value="doit_ac_test_coupon_delete">';
+            wp_nonce_field('doit_ac_test_coupon_delete'); submit_button('Видалити тестовий купон','secondary'); echo '</form>';
+        } else {
+            echo '<form method="post" action="'.esc_url(admin_url('admin-post.php')).'"><input type="hidden" name="action" value="doit_ac_test_coupon">';
+            wp_nonce_field('doit_ac_test_coupon');
+            echo '<p><label>Ваш тестовий email <input type="email" class="regular-text" name="test_email" required></label></p>';
+            submit_button('Створити тестовий промокод','secondary'); echo '</form>';
+        }
+    }
+    static function test_coupon_action() {
+        if (!current_user_can('manage_woocommerce')) wp_die('Forbidden');
+        check_admin_referer('doit_ac_test_coupon');
+        $uid=get_current_user_id();
+        $existing=(int)get_user_meta($uid,'doit_ac_test_coupon',true);
+        if ($existing && wc_get_coupon_code_by_id($existing)) wp_die('Спочатку видаліть попередній тестовий купон.');
+        $email=sanitize_email(wp_unslash($_POST['test_email'] ?? ''));
+        if (!is_email($email)) wp_die('Введіть валідний тестовий email.');
+        try {
+            $coupon=self::create_coupon($email,true);
+            update_user_meta($uid,'doit_ac_test_coupon',$coupon->get_id());
+        } catch (Throwable $e) { wp_die('Не вдалося створити тестовий купон. Перевірте налаштування WooCommerce.'); }
+        wp_safe_redirect(admin_url('admin.php?page=doit-ac-settings')); exit;
+    }
+    static function test_coupon_delete() {
+        if (!current_user_can('manage_woocommerce')) wp_die('Forbidden');
+        check_admin_referer('doit_ac_test_coupon_delete');
+        $uid=get_current_user_id(); $id=(int)get_user_meta($uid,'doit_ac_test_coupon',true);
+        if ($id) {
+            $coupon=new WC_Coupon($id);
+            if ($coupon->get_id() && $coupon->get_meta('_doit_ac_test')) $coupon->delete(true);
+        }
+        delete_user_meta($uid,'doit_ac_test_coupon');
+        wp_safe_redirect(admin_url('admin.php?page=doit-ac-settings')); exit;
     }
     static function table() { global $wpdb; return $wpdb->prefix . 'doit_abandoned_carts'; }
     static function install() {
@@ -100,6 +162,8 @@ final class DoIT_AC {
         add_action('woocommerce_store_api_checkout_order_processed',[self::class,'ordered']);
         add_action('admin_menu',[self::class,'menu']);
         add_action('admin_post_doit_ac_send',[self::class,'send']);
+        add_action('admin_post_doit_ac_test_coupon',[self::class,'test_coupon_action']);
+        add_action('admin_post_doit_ac_test_coupon_delete',[self::class,'test_coupon_delete']);
         add_action('admin_post_doit_ac_delete',[self::class,'delete_cart']);
         add_action('template_redirect',[self::class,'recover']);
         add_action('doit_ac_cleanup',[self::class,'cleanup']);
@@ -225,13 +289,8 @@ final class DoIT_AC {
         $coupon=null;
         try {
             $token=bin2hex(random_bytes(32)); $expiry=time()+self::setting('hours')*3600;
-            $coupon=new WC_Coupon();
-            $coupon->set_code('doit-'.bin2hex(random_bytes(8)));
-            $coupon->set_discount_type('fixed_cart'); $coupon->set_amount(self::setting('discount'));
-            $coupon->set_usage_limit(1); $coupon->set_usage_limit_per_user(1);
-            $coupon->set_email_restrictions([$row->email]); $coupon->set_date_expires($expiry);
-            $coupon->set_individual_use(true); $coupon->save();
-            if (!$coupon->get_id()) throw new RuntimeException('Coupon creation failed');
+            $coupon=self::create_coupon($row->email);
+            $expiry=$coupon->get_date_expires()->getTimestamp();
             $updated=$wpdb->update($t,['token_hash'=>hash('sha256',$token),'expires'=>$expiry,'coupon_id'=>$coupon->get_id()],['id'=>$id,'state'=>'sending']);
             if ($updated!==1 || !self::can_send($row) || self::existing_order($row)) throw new RuntimeException('Cart no longer eligible');
             $link=add_query_arg('doit_ac_recover',$token,home_url('/'));
