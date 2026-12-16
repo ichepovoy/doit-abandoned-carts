@@ -2,14 +2,14 @@
 /**
  * Plugin Name: DoIT Abandoned Carts
  * Description: Opt-in manual cart recovery for WooCommerce classic checkout.
- * Version: 0.3.3
+ * Version: 0.3.4
  * Requires PHP: 7.4
  * Requires Plugins: woocommerce
  * Author: DO IT
  */
 defined('ABSPATH') || exit;
 final class DoIT_AC {
-    const VERSION = '0.3.3';
+    const VERSION = '0.3.4';
     static function setting($key) {
         $defaults=['consent'=>0,'minutes'=>60,'discount'=>50,'hours'=>48,'days'=>30,'allow_without_consent'=>0];
         $options=(array)get_option('doit_ac_settings',[]);
@@ -24,13 +24,19 @@ final class DoIT_AC {
         $opts=(array)get_option('doit_ac_settings',[]);
         return $opts[$key] ?? $defaults[$key];
     }
-    static function message($code,$link,$unsubscribe) {
-        $vars=['{discount}'=>self::setting('discount'),'{hours}'=>self::setting('hours'),'{coupon}'=>$code,'{recovery_url}'=>$link];
-        $body=strtr(self::email_template('body'),$vars);
-        if (strpos($body,$code)===false) $body.="\nПромокод: ".$code;
-        if (strpos($body,$link)===false) $body.="\nВідновити кошик: ".$link;
-        $body.="\n\nВідмовитися від нагадувань: ".$unsubscribe;
-        return [strtr(self::email_template('subject'),['{discount}'=>self::setting('discount'),'{hours}'=>self::setting('hours')]),$body];
+    static function message($code,$link,$unsubscribe,$preview=false) {
+        $vars=['{discount}'=>self::setting('discount'),'{hours}'=>self::setting('hours')];
+        $text=self::email_template('body');
+        // Legacy plain-text templates included these lines; the HTML layout renders them separately.
+        $text=preg_replace('/^[ \t]*(?:Промокод|Відновити кошик|Відмовитися від нагадувань)\s*:\s*\{(?:coupon|recovery_url|unsubscribe_url)\}[ \t]*$/mu','',$text);
+        $text=strtr($text,$vars+['{coupon}'=>$code,'{recovery_url}'=>'','{unsubscribe_url}'=>'']);
+        $brand=self::sender('from_name') ?: get_bloginfo('name');
+        $brand=esc_html(wp_strip_all_tags($brand));
+        $content=nl2br(esc_html(trim($text)),false);
+        $button=$preview?'<span style="display:inline-block;padding:15px 28px;color:#fff;font-weight:bold">Завершити замовлення</span>':'<a href="'.esc_url($link).'" style="display:inline-block;padding:15px 28px;color:#fff;text-decoration:none;font-weight:bold">Завершити замовлення</a>';
+        $footer=$preview?'Відмовитися від нагадувань':'<a href="'.esc_url($unsubscribe).'" style="color:#666;text-decoration:underline">Відмовитися від нагадувань</a>';
+        $html='<!doctype html><html lang="uk"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"></head><body style="margin:0;padding:0;background:#f4f5f2;font-family:Arial,sans-serif;color:#242424"><table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#f4f5f2"><tr><td align="center" style="padding:24px 12px"><table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:600px;background:#fff;border:1px solid #e2e5dd"><tr><td align="center" style="padding:24px 20px;border-bottom:4px solid #668719;font-size:22px;font-weight:bold;color:#567414">'.$brand.'</td></tr><tr><td style="padding:28px 24px;font-size:16px;line-height:1.65">'.$content.'</td></tr><tr><td style="padding:0 24px 24px"><table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#f0f4e7;border:1px solid #dce4cb"><tr><td align="center" style="padding:22px 12px"><div style="font-size:13px;color:#52613b">Ваш персональний промокод</div><div style="font-size:24px;font-weight:bold;letter-spacing:1px;margin:10px 0;word-break:break-all">'.esc_html($code).'</div><div style="font-size:15px">Знижка '.esc_html((string)self::setting('discount')).' грн · Діє '.esc_html((string)self::setting('hours')).' год.</div></td></tr></table></td></tr><tr><td align="center" style="padding:0 24px 28px"><table role="presentation" cellspacing="0" cellpadding="0"><tr><td bgcolor="#587b14" style="border-radius:4px">'.$button.'</td></tr></table></td></tr><tr><td style="padding:0 24px 28px;font-size:15px;line-height:1.6">З повагою,<br>'.$brand.'</td></tr><tr><td align="center" style="padding:18px 20px;background:#fafafa;border-top:1px solid #e5e5e5;font-size:12px;color:#666">'.$footer.'</td></tr></table></td></tr></table></body></html>';
+        return [strtr(self::email_template('subject'),$vars),$html];
     }
     static function suppression_key($email) {
         return 'doit_ac_optout_'.hash_hmac('sha256',strtolower(trim($email)),wp_salt('auth'));
@@ -67,7 +73,7 @@ final class DoIT_AC {
         echo '<p><label>Ім’я відправника<br><input class="regular-text" name="from_name" value="'.esc_attr(self::sender('from_name')).'"></label></p><p>Якщо поля порожні, використовуються налаштування WordPress. Вказуйте лише адресу, дозволену вашим SMTP-сервісом. SMTP-плагін може перевизначити ці параметри.</p>';
         echo '<h2>Шаблон листа</h2><p><label>Тема<br><input class="regular-text" name="subject" value="'.esc_attr(self::email_template('subject')).'"></label></p>';
         echo '<p><label>Текст листа<br><textarea class="large-text" rows="12" name="body">'.esc_textarea(self::email_template('body')).'</textarea></label></p>';
-        echo '<p>Змінні: <code>{discount}</code>, <code>{hours}</code>, <code>{coupon}</code>, <code>{recovery_url}</code>. Посилання відписки додається автоматично.</p>';
+        echo '<p>Змінні тексту: <code>{discount}</code>, <code>{hours}</code>. Блок промокоду, кнопка відновлення та посилання відписки додаються автоматично.</p>';
         submit_button(); echo '</form>';
         self::test_coupon_panel();
         echo '</div>';
@@ -278,8 +284,8 @@ final class DoIT_AC {
             $coupon=$row->coupon_id?new WC_Coupon($row->coupon_id):null;
             echo '<tr><td>'.esc_html($row->email).'</td><td>'.esc_html(implode(', ',$names)).'</td><td>'.wp_kses_post(wc_price($row->total,['currency'=>$row->currency])).'</td><td>'.esc_html(wp_date('d.m.Y H:i',$row->touched)).'</td><td><strong style="color:'.esc_attr($color).'">'.esc_html($label).'</strong></td><td>'.esc_html($coupon?$coupon->get_code():'—').'</td><td>'.esc_html($row->sent_at?wp_date('d.m.Y H:i',$row->sent_at):'—').'</td><td>';
             if (self::eligible($row)) {
-                [$subject,$body]=self::message('DOIT-DEMO','[Посилання відновлення]','[Посилання відписки]');
-                echo '<details><summary>Попередній перегляд листа</summary><p><strong>'.esc_html($subject).'</strong></p><pre style="white-space:pre-wrap">'.esc_html($body).'</pre><p>Демонстраційний код; справжній буде створено при відправці.</p>';
+                [$subject,$body]=self::message('DOIT-DEMO','','',true);
+                echo '<details><summary>Попередній перегляд листа</summary><p><strong>'.esc_html($subject).'</strong></p><iframe title="Попередній перегляд листа" sandbox="" style="width:100%;min-width:280px;height:650px;border:1px solid #ddd" srcdoc="'.esc_attr($body).'"></iframe><p>Демонстраційний код; справжній буде створено при відправці.</p>';
                 self::action_form($row,'send',$row->state==='failed'?'Повторити надсилання':'Надіслати пропозицію'); echo '</details>';
             } elseif ($status==='abandoned') echo '<p>Надсилання недоступне: перевірте згоду, відписку, валюту або наявність замовлення.</p>';
             if ($row->order_id) { $order=wc_get_order($row->order_id); if ($order) echo '<p><a href="'.esc_url($order->get_edit_order_url()).'">Замовлення #'.(int)$row->order_id.'</a></p>'; }
@@ -315,7 +321,7 @@ final class DoIT_AC {
             [$subject,$body]=self::message($coupon->get_code(),$link,$unsubscribe);
             $stage='mail';
             add_action('wp_mail_failed',$capture_mail_error);
-            $headers=[];
+            $headers=['Content-Type: text/html; charset=UTF-8'];
             $from=self::sender('from_email');
             $name=self::sender('from_name');
             if ($from!=='') {
