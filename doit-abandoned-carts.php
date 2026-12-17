@@ -2,31 +2,41 @@
 /**
  * Plugin Name: DoIT Abandoned Carts
  * Description: Opt-in manual cart recovery for WooCommerce classic checkout.
- * Version: 0.3.0
+ * Version: 0.3.5
  * Requires PHP: 7.4
  * Requires Plugins: woocommerce
  * Author: DO IT
  */
 defined('ABSPATH') || exit;
 final class DoIT_AC {
-    const VERSION = '0.3.0';
+    const VERSION = '0.3.5';
     static function setting($key) {
         $defaults=['consent'=>0,'minutes'=>60,'discount'=>50,'hours'=>48,'days'=>30,'allow_without_consent'=>0];
         $options=(array)get_option('doit_ac_settings',[]);
         return isset($options[$key]) ? (int)$options[$key] : $defaults[$key];
+    }
+    static function sender($key) {
+        $opts=(array)get_option('doit_ac_settings',[]);
+        return (string)($opts[$key] ?? '');
     }
     static function email_template($key) {
         $defaults=['subject'=>'Ваша покупка чекає на вас','body'=>"Вітаємо!\n\nВи не завершили оформлення замовлення. Ми підготували для вас знижку {discount} грн протягом {hours} годин.\n\nПромокод: {coupon}\nВідновити кошик: {recovery_url}"];
         $opts=(array)get_option('doit_ac_settings',[]);
         return $opts[$key] ?? $defaults[$key];
     }
-    static function message($code,$link,$unsubscribe) {
-        $vars=['{discount}'=>self::setting('discount'),'{hours}'=>self::setting('hours'),'{coupon}'=>$code,'{recovery_url}'=>$link];
-        $body=strtr(self::email_template('body'),$vars);
-        if (strpos($body,$code)===false) $body.="\nПромокод: ".$code;
-        if (strpos($body,$link)===false) $body.="\nВідновити кошик: ".$link;
-        $body.="\n\nВідмовитися від нагадувань: ".$unsubscribe;
-        return [strtr(self::email_template('subject'),['{discount}'=>self::setting('discount'),'{hours}'=>self::setting('hours')]),$body];
+    static function message($code,$link,$unsubscribe,$preview=false) {
+        $vars=['{discount}'=>self::setting('discount'),'{hours}'=>self::setting('hours')];
+        $text=self::email_template('body');
+        // Legacy plain-text templates included these lines; the HTML layout renders them separately.
+        $text=preg_replace('/^[ \t]*(?:Промокод|Відновити кошик|Відмовитися від нагадувань)[ \t]*:[ \t]*\{(?:coupon|recovery_url|unsubscribe_url)\}[ \t]*\r?$/mu','',$text);
+        $text=strtr($text,$vars+['{coupon}'=>$code,'{recovery_url}'=>'','{unsubscribe_url}'=>'']);
+        $brand=self::sender('from_name') ?: get_bloginfo('name');
+        $brand=esc_html(wp_strip_all_tags($brand));
+        $content=nl2br(esc_html(trim($text)),false);
+        $button=$preview?'<span style="display:inline-block;padding:15px 28px;color:#fff;font-weight:bold">Завершити замовлення</span>':'<a href="'.esc_url($link).'" style="display:inline-block;padding:15px 28px;color:#fff;text-decoration:none;font-weight:bold">Завершити замовлення</a>';
+        $footer=$preview?'Відмовитися від нагадувань':'<a href="'.esc_url($unsubscribe).'" style="color:#666;text-decoration:underline">Відмовитися від нагадувань</a>';
+        $html='<!doctype html><html lang="uk"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"></head><body style="margin:0;padding:0;background:#f4f5f2;font-family:Arial,sans-serif;color:#242424"><table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#f4f5f2"><tr><td align="center" style="padding:24px 12px"><table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:600px;background:#fff;border:1px solid #e2e5dd"><tr><td align="center" style="padding:24px 20px;border-bottom:4px solid #668719;font-size:22px;font-weight:bold;color:#567414">'.$brand.'</td></tr><tr><td style="padding:28px 24px;font-size:16px;line-height:1.65">'.$content.'</td></tr><tr><td style="padding:0 24px 24px"><table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#f0f4e7;border:1px solid #dce4cb"><tr><td align="center" style="padding:22px 12px"><div style="font-size:13px;color:#52613b">Ваш персональний промокод</div><div style="font-size:24px;font-weight:bold;letter-spacing:1px;margin:10px 0;word-break:break-all">'.esc_html($code).'</div><div style="font-size:15px">Знижка '.esc_html((string)self::setting('discount')).' грн · Діє '.esc_html((string)self::setting('hours')).' год.</div></td></tr></table></td></tr><tr><td align="center" style="padding:0 24px 28px"><table role="presentation" cellspacing="0" cellpadding="0"><tr><td bgcolor="#587b14" style="border-radius:4px">'.$button.'</td></tr></table></td></tr><tr><td align="center" style="padding:18px 20px;background:#fafafa;border-top:1px solid #e5e5e5;font-size:12px;color:#666">'.$footer.'</td></tr></table></td></tr></table></body></html>';
+        return [strtr(self::email_template('subject'),$vars),$html];
     }
     static function suppression_key($email) {
         return 'doit_ac_optout_'.hash_hmac('sha256',strtolower(trim($email)),wp_salt('auth'));
@@ -45,6 +55,10 @@ final class DoIT_AC {
                 $opts[$k]=max($bounds[0],min($bounds[1],absint($_POST[$k] ?? self::setting($k))));
             $opts['subject']=sanitize_text_field(wp_unslash($_POST['subject'] ?? self::email_template('subject')));
             $opts['body']=sanitize_textarea_field(wp_unslash($_POST['body'] ?? self::email_template('body')));
+            $raw=trim(wp_unslash($_POST['from_email'] ?? ''));
+            if ($raw!=='' && !is_email($raw)) wp_die('Введіть коректний email відправника.', '', ['back_link'=>true]);
+            $opts['from_email']=sanitize_email($raw);
+            $opts['from_name']=sanitize_text_field(wp_unslash($_POST['from_name'] ?? ''));
             update_option('doit_ac_settings',$opts,false);
             echo '<div class="notice notice-success"><p>Налаштування збережено.</p></div>';
         }
@@ -55,10 +69,74 @@ final class DoIT_AC {
         foreach (['minutes'=>'Неактивність, хв','discount'=>'Знижка, грн','hours'=>'Дія купона, год','days'=>'Зберігання, днів'] as $k=>$label)
             echo '<p><label>'.esc_html($label).' <input type="number" min="1" name="'.esc_attr($k).'" value="'.self::setting($k).'"></label></p>';
         echo '<p>Лише ручне надсилання. Повідомте про обробку даних у політиці конфіденційності.</p>';
+        echo '<h2>Відправник</h2><p><label>Email відправника<br><input type="email" class="regular-text" name="from_email" value="'.esc_attr(self::sender('from_email')).'"></label></p>';
+        echo '<p><label>Ім’я відправника<br><input class="regular-text" name="from_name" value="'.esc_attr(self::sender('from_name')).'"></label></p><p>Якщо поля порожні, використовуються налаштування WordPress. Вказуйте лише адресу, дозволену вашим SMTP-сервісом. SMTP-плагін може перевизначити ці параметри.</p>';
         echo '<h2>Шаблон листа</h2><p><label>Тема<br><input class="regular-text" name="subject" value="'.esc_attr(self::email_template('subject')).'"></label></p>';
         echo '<p><label>Текст листа<br><textarea class="large-text" rows="12" name="body">'.esc_textarea(self::email_template('body')).'</textarea></label></p>';
-        echo '<p>Змінні: <code>{discount}</code>, <code>{hours}</code>, <code>{coupon}</code>, <code>{recovery_url}</code>. Посилання відписки додається автоматично.</p>';
-        submit_button(); echo '</form></div>';
+        echo '<p>Змінні тексту: <code>{discount}</code>, <code>{hours}</code>. Блок промокоду, кнопка відновлення та посилання відписки додаються автоматично.</p>';
+        submit_button(); echo '</form>';
+        self::test_coupon_panel();
+        echo '</div>';
+    }
+    static function create_coupon($email,$test=false) {
+        if (!is_email($email) || get_woocommerce_currency()!=='UAH') throw new RuntimeException('Invalid email or currency.');
+        $coupon=new WC_Coupon();
+        $coupon->set_code(($test?'doit-test-':'doit-').bin2hex(random_bytes(8)));
+        $coupon->set_discount_type('fixed_cart');
+        $coupon->set_amount(self::setting('discount'));
+        $coupon->set_usage_limit(1);
+        $coupon->set_usage_limit_per_user(1);
+        $coupon->set_email_restrictions([$email]);
+        $coupon->set_date_expires(time()+self::setting('hours')*3600);
+        $coupon->set_individual_use(true);
+        if ($test) {
+            $coupon->set_description('DoIT — тестовий купон, без надсилання листа');
+            $coupon->update_meta_data('_doit_ac_test',1);
+        }
+        $coupon->save();
+        if (!$coupon->get_id()) throw new RuntimeException('Coupon creation failed');
+        return $coupon;
+    }
+    static function test_coupon_panel() {
+        $id=(int)get_user_meta(get_current_user_id(),'doit_ac_test_coupon',true);
+        $coupon=$id?new WC_Coupon($id):null;
+        echo '<hr><h2>Тестування генерації промокоду</h2><p>Створює справжній одноразовий купон WooCommerce для вашого тестового email. Не надсилає листів, не змінює кошики та статистику. Використовуйте лише власну тестову адресу.</p>';
+        if ($coupon && $coupon->get_id() && $coupon->get_meta('_doit_ac_test')) {
+            $expiry=$coupon->get_date_expires();
+            echo '<div class="notice notice-info inline"><p><strong>Код:</strong> <code>'.esc_html($coupon->get_code()).'</code> · ID: '.(int)$coupon->get_id().' · Знижка: '.esc_html($coupon->get_amount()).' грн · Діє до: '.esc_html($expiry?wp_date('d.m.Y H:i',$expiry->getTimestamp()):'—').'</p><p>Email: '.esc_html(implode(', ',$coupon->get_email_restrictions())).' · Ліміт: '.(int)$coupon->get_usage_limit().' · Використано: '.(int)$coupon->get_usage_count().'</p><p><a href="'.esc_url(get_edit_post_link($coupon->get_id(),'raw')).'">Відкрити купон WooCommerce</a></p></div>';
+            echo '<form method="post" action="'.esc_url(admin_url('admin-post.php')).'"><input type="hidden" name="action" value="doit_ac_test_coupon_delete">';
+            wp_nonce_field('doit_ac_test_coupon_delete'); submit_button('Видалити тестовий купон','secondary'); echo '</form>';
+        } else {
+            echo '<form method="post" action="'.esc_url(admin_url('admin-post.php')).'"><input type="hidden" name="action" value="doit_ac_test_coupon">';
+            wp_nonce_field('doit_ac_test_coupon');
+            echo '<p><label>Ваш тестовий email <input type="email" class="regular-text" name="test_email" required></label></p>';
+            submit_button('Створити тестовий промокод','secondary'); echo '</form>';
+        }
+    }
+    static function test_coupon_action() {
+        if (!current_user_can('manage_woocommerce')) wp_die('Forbidden');
+        check_admin_referer('doit_ac_test_coupon');
+        $uid=get_current_user_id();
+        $existing=(int)get_user_meta($uid,'doit_ac_test_coupon',true);
+        if ($existing && wc_get_coupon_code_by_id($existing)) wp_die('Спочатку видаліть попередній тестовий купон.');
+        $email=sanitize_email(wp_unslash($_POST['test_email'] ?? ''));
+        if (!is_email($email)) wp_die('Введіть валідний тестовий email.');
+        try {
+            $coupon=self::create_coupon($email,true);
+            update_user_meta($uid,'doit_ac_test_coupon',$coupon->get_id());
+        } catch (Throwable $e) { wp_die(esc_html('Не вдалося створити тестовий купон: '.sanitize_text_field($e->getMessage())), 'DoIT Abandoned Carts', ['back_link'=>true]); }
+        wp_safe_redirect(admin_url('admin.php?page=doit-ac-settings')); exit;
+    }
+    static function test_coupon_delete() {
+        if (!current_user_can('manage_woocommerce')) wp_die('Forbidden');
+        check_admin_referer('doit_ac_test_coupon_delete');
+        $uid=get_current_user_id(); $id=(int)get_user_meta($uid,'doit_ac_test_coupon',true);
+        if ($id) {
+            $coupon=new WC_Coupon($id);
+            if ($coupon->get_id() && $coupon->get_meta('_doit_ac_test')) $coupon->delete(true);
+        }
+        delete_user_meta($uid,'doit_ac_test_coupon');
+        wp_safe_redirect(admin_url('admin.php?page=doit-ac-settings')); exit;
     }
     static function table() { global $wpdb; return $wpdb->prefix . 'doit_abandoned_carts'; }
     static function install() {
@@ -100,6 +178,8 @@ final class DoIT_AC {
         add_action('woocommerce_store_api_checkout_order_processed',[self::class,'ordered']);
         add_action('admin_menu',[self::class,'menu']);
         add_action('admin_post_doit_ac_send',[self::class,'send']);
+        add_action('admin_post_doit_ac_test_coupon',[self::class,'test_coupon_action']);
+        add_action('admin_post_doit_ac_test_coupon_delete',[self::class,'test_coupon_delete']);
         add_action('admin_post_doit_ac_delete',[self::class,'delete_cart']);
         add_action('template_redirect',[self::class,'recover']);
         add_action('doit_ac_cleanup',[self::class,'cleanup']);
@@ -164,7 +244,7 @@ final class DoIT_AC {
         add_submenu_page('woocommerce','Налаштування кошиків','Налаштування кошиків','manage_woocommerce','doit-ac-settings',[self::class,'settings_page']);
     }
     static function eligible($row) {
-        return $row->state==='active' && $row->touched<=time()-self::setting('minutes')*60 && self::can_send($row) && $row->currency==='UAH' && get_woocommerce_currency()==='UAH' && !self::existing_order($row);
+        return in_array($row->state,['active','failed'],true) && !(int)$row->sent_at && !(int)$row->coupon_id && $row->touched<=time()-self::setting('minutes')*60 && self::can_send($row) && $row->currency==='UAH' && get_woocommerce_currency()==='UAH' && !self::existing_order($row);
     }
     static function delete_cart() {
         if (!current_user_can('manage_woocommerce')) wp_die('Forbidden');
@@ -204,9 +284,9 @@ final class DoIT_AC {
             $coupon=$row->coupon_id?new WC_Coupon($row->coupon_id):null;
             echo '<tr><td>'.esc_html($row->email).'</td><td>'.esc_html(implode(', ',$names)).'</td><td>'.wp_kses_post(wc_price($row->total,['currency'=>$row->currency])).'</td><td>'.esc_html(wp_date('d.m.Y H:i',$row->touched)).'</td><td><strong style="color:'.esc_attr($color).'">'.esc_html($label).'</strong></td><td>'.esc_html($coupon?$coupon->get_code():'—').'</td><td>'.esc_html($row->sent_at?wp_date('d.m.Y H:i',$row->sent_at):'—').'</td><td>';
             if (self::eligible($row)) {
-                [$subject,$body]=self::message('DOIT-DEMO','[Посилання відновлення]','[Посилання відписки]');
-                echo '<details><summary>Попередній перегляд листа</summary><p><strong>'.esc_html($subject).'</strong></p><pre style="white-space:pre-wrap">'.esc_html($body).'</pre><p>Демонстраційний код; справжній буде створено при відправці.</p>';
-                self::action_form($row,'send','Надіслати пропозицію'); echo '</details>';
+                [$subject,$body]=self::message('DOIT-DEMO','','',true);
+                echo '<details><summary>Попередній перегляд листа</summary><p><strong>'.esc_html($subject).'</strong></p><iframe title="Попередній перегляд листа" sandbox="" style="width:100%;min-width:280px;height:650px;border:1px solid #ddd" srcdoc="'.esc_attr($body).'"></iframe><p>Демонстраційний код; справжній буде створено при відправці.</p>';
+                self::action_form($row,'send',$row->state==='failed'?'Повторити надсилання':'Надіслати пропозицію'); echo '</details>';
             } elseif ($status==='abandoned') echo '<p>Надсилання недоступне: перевірте згоду, відписку, валюту або наявність замовлення.</p>';
             if ($row->order_id) { $order=wc_get_order($row->order_id); if ($order) echo '<p><a href="'.esc_url($order->get_edit_order_url()).'">Замовлення #'.(int)$row->order_id.'</a></p>'; }
             if ($row->state!=='sending') { echo '<details><summary>Видалити кошик</summary><p>Видалити запис без можливості відновлення?</p>'; self::action_form($row,'delete','Підтвердити видалення'); echo '</details>'; }
@@ -219,31 +299,47 @@ final class DoIT_AC {
         $id=absint($_POST['id'] ?? 0); check_admin_referer('doit_ac_send_'.$id);
         global $wpdb; $t=self::table();
         $row=$wpdb->get_row($wpdb->prepare("SELECT * FROM $t WHERE id=%d",$id));
-        if (!$row || $row->state!=='active' || $row->touched>time()-self::setting('minutes')*60 || !self::can_send($row) || self::existing_order($row)) wp_die('Cart is not eligible.');
+        if (!$row || !self::eligible($row)) wp_die('Cart is not eligible.');
         if ($row->currency!=='UAH' || get_woocommerce_currency()!=='UAH') wp_die('MVP supports UAH only.');
-        if (1!==$wpdb->update($t,['state'=>'sending'],['id'=>$id,'state'=>'active'])) wp_die('Already processed.');
+        if (1!==$wpdb->update($t,['state'=>'sending'],['id'=>$id,'state'=>$row->state,'sent_at'=>0,'coupon_id'=>0])) wp_die('Already processed.');
         $coupon=null;
+        $stage='token';
+        $mail_error='';
+        $capture_mail_error=static function($error) use (&$mail_error) { $mail_error=$error->get_error_message(); };
         try {
             $token=bin2hex(random_bytes(32)); $expiry=time()+self::setting('hours')*3600;
-            $coupon=new WC_Coupon();
-            $coupon->set_code('doit-'.bin2hex(random_bytes(8)));
-            $coupon->set_discount_type('fixed_cart'); $coupon->set_amount(self::setting('discount'));
-            $coupon->set_usage_limit(1); $coupon->set_usage_limit_per_user(1);
-            $coupon->set_email_restrictions([$row->email]); $coupon->set_date_expires($expiry);
-            $coupon->set_individual_use(true); $coupon->save();
-            if (!$coupon->get_id()) throw new RuntimeException('Coupon creation failed');
+            $stage='coupon';
+            $coupon=self::create_coupon($row->email);
+            $expiry=$coupon->get_date_expires()->getTimestamp();
+            $stage='database';
             $updated=$wpdb->update($t,['token_hash'=>hash('sha256',$token),'expires'=>$expiry,'coupon_id'=>$coupon->get_id()],['id'=>$id,'state'=>'sending']);
-            if ($updated!==1 || !self::can_send($row) || self::existing_order($row)) throw new RuntimeException('Cart no longer eligible');
+            if ($updated!==1) throw new RuntimeException('Coupon reference update failed: '.($wpdb->last_error ?: 'Cart state changed'));
+            $stage='eligibility';
+            if (!self::can_send($row) || self::existing_order($row)) throw new RuntimeException('Cart no longer eligible');
             $link=add_query_arg('doit_ac_recover',$token,home_url('/'));
             $unsubscribe=add_query_arg('doit_ac_unsubscribe',$token,home_url('/'));
             [$subject,$body]=self::message($coupon->get_code(),$link,$unsubscribe);
-            if (!wp_mail($row->email,$subject,$body)) throw new RuntimeException('Mail failed');
+            $stage='mail';
+            add_action('wp_mail_failed',$capture_mail_error);
+            $headers=['Content-Type: text/html; charset=UTF-8'];
+            $from=self::sender('from_email');
+            $name=self::sender('from_name');
+            if ($from!=='') {
+                if (!is_email($from)) throw new RuntimeException('Invalid configured sender email');
+                $headers[]='From: '.($name!==''?str_replace(['<','>','"'], '',$name).' <'.$from.'>':$from);
+            }
+            try { $accepted=wp_mail($row->email,$subject,$body,$headers); }
+            finally { remove_action('wp_mail_failed',$capture_mail_error); }
+            if (!$accepted) throw new RuntimeException($mail_error ?: 'wp_mail returned false');
+            $stage='sent';
             $wpdb->update($t,['sent_at'=>time()],['id'=>$id]);
             $wpdb->update($t,['state'=>'sent'],['id'=>$id,'state'=>'sending']);
         } catch (Throwable $e) {
             if ($coupon && $coupon->get_id()) $coupon->delete(true);
             $wpdb->update($t,['state'=>'failed','token_hash'=>null,'coupon_id'=>0],['id'=>$id,'state'=>'sending']);
-            wp_die('Sending failed. Check mail configuration and cart status.');
+            $detail=sanitize_text_field($e->getMessage());
+            // Diagnostics are restricted to the administrator initiating this request.
+            wp_die(esc_html('Помилка на етапі '.$stage.': '.$detail), 'DoIT Abandoned Carts', ['back_link'=>true]);
         }
         wp_safe_redirect(admin_url('admin.php?page=doit-ac')); exit;
     }
